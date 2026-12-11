@@ -1,8 +1,14 @@
 using System;
+using System.Collections;
 using System.Collections.Generic;
 using System.IO;
+using System.Linq;
+using System.Reflection;
+using HutongGames.PlayMaker;
+using HutongGames.PlayMaker.Actions;
 using Ionic.Zip;
 using UnityEngine;
+using UnityEngine.UI;
 using UnityStandardAssets.ImageEffects;
 
 namespace MWC_Localization_Core
@@ -13,16 +19,15 @@ namespace MWC_Localization_Core
         private const string GameSceneName = "GAME";
         private const string TextureFolderName = "texture";
         private const string DriversLicenceTextureName = "drivers_lincence";
+        private const string WildVestTitleReplacementName = "title #156256";
+        private const string PokerMachinePath = "PERAPORTTI/Building/LOD100/VideoPoker/GameLogic/Rami-Pokeri";
         private const string RallyRegistrationObjectPath = "RallyRegistration";
         private const string RallyRegistrationFsmName = "Setup";
         private const string RallyRegistrationStateName = "Init";
         private const string RallyCoverMaterialName = "cover 1";
         private const string RallyCoverReplacementTextureName = "rally_registercard";
-
-        // The rally FSM swaps textures onto the registration card at runtime. Renderers
-        // under RallyRegistration look up "<original texture name>card", so pack authors
-        // can target the card variant separately from same-named textures elsewhere.
         private const string RallyCardTextureSuffix = "card";
+        private const int ModTextureDelayFrames = 1;
 
         private static readonly string[] TexturePropertyNames = new string[]
         {
@@ -65,34 +70,66 @@ namespace MWC_Localization_Core
         private readonly Dictionary<ScreenOverlay, Texture2D> originalOverlayTextures =
             new Dictionary<ScreenOverlay, Texture2D>();
 
+        private readonly Dictionary<Image, Sprite> originalImageSprites =
+            new Dictionary<Image, Sprite>();
+
+        private readonly Dictionary<Sprite, Sprite> replacementSprites =
+            new Dictionary<Sprite, Sprite>();
+
+        private readonly HashSet<Sprite> replacementSpriteSet =
+            new HashSet<Sprite>();
+
         private readonly HashSet<string> sceneTextureKeys =
             new HashSet<string>(StringComparer.OrdinalIgnoreCase);
 
         private readonly HashSet<string> matchedTextureNames =
             new HashSet<string>(StringComparer.OrdinalIgnoreCase);
 
+        private static readonly FieldInfo serializedObjectParamsField = FsmUtils.GetField(typeof(ActionData), "unityObjectParams");
+        private static readonly FieldInfo serializedFsmObjectParamsField = FsmUtils.GetField(typeof(ActionData), "fsmObjectParams");
+        private static readonly FieldInfo serializedFsmVarParamsField = FsmUtils.GetField(typeof(ActionData), "fsmVarParams");
+        private static readonly FieldInfo serializedPropertyParamsField = FsmUtils.GetField(typeof(ActionData), "fsmPropertyParams");
+        private static readonly Dictionary<Type, FieldInfo[]> textureActionFields = new Dictionary<Type, FieldInfo[]>();
+
+        private readonly List<Action> restoreTextureReferences = new List<Action>();
+        private readonly HashSet<object> visitedTextureParameters = new HashSet<object>();
+
+        private readonly Func<bool> getLoadTextureMods;
+        private readonly Func<bool> isEnabled;
+        private Material[] capturedMaterials;
+        private ScreenOverlay[] capturedOverlays;
+        private Image[] capturedImages;
+        private GUITexture[] capturedGuiTextures;
+        private PlayMakerFSM[] capturedFsms;
+        private PlayMakerArrayListProxy[] capturedArrayLists;
         private string textureFolder;
         private string loadedSceneName;
         private bool hasApplied;
         private bool hasLoadedReplacementTextures;
-
-        // FSM instance the rally hook was injected into. Deliberately not cleared by
-        // ResetRuntimeState: F8 reuses the same FSM, and re-injecting would stack a
-        // duplicate action on every reload. A new GAME load yields a new FSM instance.
         private PlayMakerFSM rallyHookedFsm;
+        private GameObject hookedPokerMachine;
+        private bool pendingModTextureApply;
+        private int modTextureDelayFramesRemaining;
 
-        public string Name { get { return "TextureReplacementSurface"; } }
-        public SurfaceCadence Cadence { get { return SurfaceCadence.OncePerScene; } }
-        public bool IsComplete { get { return hasApplied; } }
-
-        // Read lazily so toggling the mod setting takes effect on the next F8 / scene load
-        // (F8 already restores originals in ClearTranslations before InitialPass runs).
-        private readonly Func<bool> isEnabled;
+        public TextureReplacementSurface()
+            : this(null, null)
+        {
+        }
 
         public TextureReplacementSurface(Func<bool> isEnabled)
+            : this(null, isEnabled)
         {
+        }
+
+        public TextureReplacementSurface(Func<bool> getLoadTextureMods, Func<bool> isEnabled)
+        {
+            this.getLoadTextureMods = getLoadTextureMods;
             this.isEnabled = isEnabled;
         }
+
+        public string Name { get { return "TextureReplacementSurface"; } }
+        public SurfaceCadence Cadence { get { return ShouldLoadTextureMods() ? SurfaceCadence.PerFrame : SurfaceCadence.OncePerScene; } }
+        public bool IsComplete { get { return hasApplied; } }
 
         public void Initialize(TranslationContext ctx)
         {
@@ -115,12 +152,42 @@ namespace MWC_Localization_Core
             }
 
             EnsureReplacementTexturesLoaded(sceneName);
+            if (sceneName == GameSceneName && ShouldLoadTextureMods())
+            {
+                if (replacementTextures.Count == 0 || sceneTextureKeys.Count == 0)
+                {
+                    hasApplied = true;
+                    return 0;
+                }
+
+                pendingModTextureApply = true;
+                modTextureDelayFramesRemaining = ModTextureDelayFrames;
+                CoreConsole.Print($"[{Name}] Waiting one frame for texture targets from other mods");
+                return 0;
+            }
+
+            return ApplyLoadedTextures();
+        }
+
+        private int ApplyLoadedTextures()
+        {
+            if (hasApplied)
+                return 0;
 
             int applied = 0;
             applied += ApplyMaterialTextures();
             applied += ApplyCameraOverlays();
-            applied += InstallRallyRefreshHook(sceneName);
+            applied += ApplyImageSprites();
+            if (loadedSceneName == GameSceneName && replacementTextures.Count > 0 && sceneTextureKeys.Count > 0)
+            {
+                applied += ApplyGuiTextures();
+                applied += ApplyPlayMakerTextureReferences();
+            }
+            if (loadedSceneName == GameSceneName && sceneTextureKeys.Any(name => name.StartsWith("Pokeri-", StringComparison.OrdinalIgnoreCase)))
+                applied += InstallPokerTextureHooks();
+            applied += InstallRallyRefreshHook(loadedSceneName);
 
+            pendingModTextureApply = false;
             hasApplied = true;
             LogUnmatchedTextures();
             return applied;
@@ -128,21 +195,52 @@ namespace MWC_Localization_Core
 
         public int MonitorTick(float deltaTime)
         {
-            return 0;
+            if (!pendingModTextureApply)
+                return 0;
+
+            if (Application.loadedLevelName != GameSceneName)
+            {
+                pendingModTextureApply = false;
+                hasApplied = true;
+                return 0;
+            }
+
+            if (modTextureDelayFramesRemaining > 0)
+            {
+                modTextureDelayFramesRemaining--;
+                return 0;
+            }
+
+            return ApplyLoadedTextures();
         }
 
         public void Reset()
         {
+            RestorePlayMakerTextureReferences();
             PruneDestroyedBackups();
             ResetRuntimeState();
         }
 
         public void ClearTranslations()
         {
+            RestoreOriginalImageSprites();
             RestoreOriginalTextures();
+            RestorePlayMakerTextureReferences();
+            DestroyReplacementSprites();
             DestroyReplacementTextures();
             replacementTextures.Clear();
             ResetRuntimeState();
+        }
+
+        internal void CaptureTextureTargetsBeforeMods()
+        {
+            if (ShouldLoadTextureMods())
+            {
+                ClearCapturedTextureTargets();
+                return;
+            }
+
+            CaptureTextureTargets();
         }
 
         private void ResetRuntimeState()
@@ -150,8 +248,60 @@ namespace MWC_Localization_Core
             loadedSceneName = null;
             hasApplied = false;
             hasLoadedReplacementTextures = false;
+            pendingModTextureApply = false;
+            modTextureDelayFramesRemaining = 0;
             sceneTextureKeys.Clear();
             matchedTextureNames.Clear();
+        }
+
+        private void CaptureTextureTargets()
+        {
+            capturedMaterials = Resources.FindObjectsOfTypeAll<Material>();
+            capturedOverlays = Resources.FindObjectsOfTypeAll<ScreenOverlay>();
+            capturedImages = Resources.FindObjectsOfTypeAll<Image>();
+            capturedGuiTextures = Resources.FindObjectsOfTypeAll<GUITexture>();
+            capturedFsms = Resources.FindObjectsOfTypeAll<PlayMakerFSM>();
+            capturedArrayLists = Resources.FindObjectsOfTypeAll<PlayMakerArrayListProxy>();
+            CoreConsole.Print($"[{Name}] Captured original texture targets: {Count(capturedMaterials)} materials, {Count(capturedOverlays)} overlays, {Count(capturedImages)} images");
+        }
+
+        private void ClearCapturedTextureTargets()
+        {
+            capturedMaterials = null;
+            capturedOverlays = null;
+            capturedImages = null;
+            capturedGuiTextures = null;
+            capturedFsms = null;
+            capturedArrayLists = null;
+        }
+
+        private Material[] GetMaterialTargets()
+        {
+            if (loadedSceneName == GameSceneName && !ShouldLoadTextureMods() && capturedMaterials != null)
+                return capturedMaterials;
+
+            return Resources.FindObjectsOfTypeAll<Material>();
+        }
+
+        private ScreenOverlay[] GetOverlayTargets()
+        {
+            if (loadedSceneName == GameSceneName && !ShouldLoadTextureMods() && capturedOverlays != null)
+                return capturedOverlays;
+
+            return Resources.FindObjectsOfTypeAll<ScreenOverlay>();
+        }
+
+        private Image[] GetImageTargets()
+        {
+            if (loadedSceneName == GameSceneName && !ShouldLoadTextureMods() && capturedImages != null)
+                return capturedImages;
+
+            return Resources.FindObjectsOfTypeAll<Image>();
+        }
+
+        private bool ShouldLoadTextureMods()
+        {
+            return getLoadTextureMods != null && getLoadTextureMods();
         }
 
         private void EnsureReplacementTexturesLoaded(string sceneName)
@@ -203,7 +353,6 @@ namespace MWC_Localization_Core
 
                         sceneTextureKeys.Add(textureName);
 
-                        // Already decoded by an earlier scene (or an earlier ZIP) — skip the extract.
                         if (replacementTextures.ContainsKey(textureName))
                             continue;
 
@@ -221,11 +370,11 @@ namespace MWC_Localization_Core
                 }
 
                 if (totalPngCount > 0)
-                    CoreConsole.Print($"[{Name}] Loaded texture ZIP '{Path.GetFileName(zipFile)}' with {totalPngCount} PNG texture replacement(s)");
+                    CoreConsole.Print($"[{Name}] Loaded texture ZIP '{Path.GetFileName(zipFile)}' with {totalPngCount} PNG entries");
             }
             catch (Exception ex)
             {
-                CoreConsole.Warning($"[{Name}] Failed reading texture ZIP '{zipFile}': {ex.Message}");
+                CoreConsole.Warning($"[{Name}] Failed to read texture ZIP '{zipFile}': {ex.Message}");
             }
         }
 
@@ -239,7 +388,6 @@ namespace MWC_Localization_Core
 
             try
             {
-                // Mipmapped so world-space replacements don't shimmer at distance.
                 Texture2D texture = new Texture2D(2, 2, TextureFormat.ARGB32, true);
                 if (!texture.LoadImage(bytes))
                 {
@@ -249,13 +397,12 @@ namespace MWC_Localization_Core
                 }
 
                 texture.name = textureName;
-                // Rebuild mips and drop the CPU-side pixel copy; nothing reads pixels back.
                 texture.Apply(true, true);
                 return texture;
             }
             catch (Exception ex)
             {
-                CoreConsole.Warning($"[TextureReplacementSurface] Failed loading PNG '{displayName}': {ex.Message}");
+                CoreConsole.Warning($"[TextureReplacementSurface] Failed to load PNG '{displayName}': {ex.Message}");
                 return null;
             }
         }
@@ -265,7 +412,7 @@ namespace MWC_Localization_Core
             if (replacementTextures.Count == 0 || sceneTextureKeys.Count == 0)
                 return 0;
 
-            Material[] materials = Resources.FindObjectsOfTypeAll<Material>();
+            Material[] materials = GetMaterialTargets();
             if (materials == null || materials.Length == 0)
                 return 0;
 
@@ -297,7 +444,7 @@ namespace MWC_Localization_Core
                 Texture2D replacement;
                 string matchedName;
                 if (!TryGetRallyCoverReplacement(material, propertyName, currentTexture, out replacement, out matchedName)
-                    && !TryGetReplacementTexture(currentTexture.name, textureKeySuffix, out replacement, out matchedName))
+                    && !TryGetReplacementTexture(currentTexture, textureKeySuffix, out replacement, out matchedName))
                 {
                     return 0;
                 }
@@ -316,7 +463,6 @@ namespace MWC_Localization_Core
                 material.SetTexture(propertyName, replacement);
                 matchedTextureNames.Add(matchedName);
 
-                CoreConsole.Print($"[{Name}] Replaced {propertyName} '{currentTexture.name}' in material '{material.name}'");
                 return 1;
             }
             catch (Exception ex)
@@ -326,12 +472,276 @@ namespace MWC_Localization_Core
             }
         }
 
+        private int ApplyGuiTextures()
+        {
+            GUITexture[] guiTextures = !ShouldLoadTextureMods() && capturedGuiTextures != null
+                ? capturedGuiTextures
+                : Resources.FindObjectsOfTypeAll<GUITexture>();
+            int applied = 0;
+            foreach (GUITexture gui in guiTextures)
+            {
+                if (gui != null)
+                    applied += ApplyTextureReference(gui.texture, () => gui != null ? gui.texture : null,
+                        replacement => gui.texture = replacement);
+            }
+            return applied;
+        }
+
+        private int ApplyPlayMakerTextureReferences()
+        {
+            bool useCapturedTargets = !ShouldLoadTextureMods();
+            PlayMakerFSM[] fsms = useCapturedTargets && capturedFsms != null
+                ? capturedFsms
+                : Resources.FindObjectsOfTypeAll<PlayMakerFSM>();
+            PlayMakerArrayListProxy[] lists = useCapturedTargets && capturedArrayLists != null
+                ? capturedArrayLists
+                : Resources.FindObjectsOfTypeAll<PlayMakerArrayListProxy>();
+            int applied = ApplyFsmTextureVariables(FsmVariables.GlobalVariables);
+
+            foreach (PlayMakerFSM fsm in fsms)
+            {
+                if (fsm == null || fsm.Fsm == null)
+                    continue;
+
+                applied += ApplyFsmTextureVariables(fsm.FsmVariables);
+                FsmState[] states = fsm.FsmStates;
+                if (states == null)
+                    continue;
+
+                foreach (FsmState state in states)
+                {
+                    if (state == null)
+                        continue;
+
+                    // Reading Actions on a state with no FSM owner asks PlayMaker to
+                    // instantiate unbound actions. For those states, use only the data
+                    // PlayMaker will read when it initializes the state itself.
+                    ActionData data = state.ActionData;
+                    IList objects = data == null ? null : serializedObjectParamsField?.GetValue(data) as IList;
+                    IList fsmObjects = data == null ? null : serializedFsmObjectParamsField?.GetValue(data) as IList;
+                    IList fsmVars = data == null ? null : serializedFsmVarParamsField?.GetValue(data) as IList;
+                    IList properties = data == null ? null : serializedPropertyParamsField?.GetValue(data) as IList;
+                    if (state.IsInitialized && (state.ActionsLoaded || ContainsTextureTarget(objects)
+                        || ContainsTextureTarget(fsmObjects) || ContainsTextureTarget(fsmVars)
+                        || ContainsTextureTarget(properties)))
+                    {
+                        FsmStateAction[] actions = state.Actions;
+                        if (actions != null)
+                        {
+                            foreach (FsmStateAction action in actions)
+                                applied += ApplyLoadedActionTextureReferences(action);
+                        }
+                    }
+
+                    applied += ApplyTextureList(objects) + ApplyTextureList(fsmObjects)
+                        + ApplyTextureList(fsmVars) + ApplyTextureList(properties);
+                }
+            }
+
+            foreach (PlayMakerArrayListProxy proxy in lists)
+            {
+                if (proxy == null)
+                    continue;
+
+                applied += ApplyTextureList(proxy.preFillTextureList);
+                applied += ApplyTextureList(proxy.preFillObjectList);
+                applied += ApplyTextureList(proxy._arrayList);
+            }
+
+            visitedTextureParameters.Clear();
+            if (applied > 0)
+                CoreConsole.Print($"[{Name}] Replaced {applied} PlayMaker texture references");
+            return applied;
+        }
+
+        private int ApplyFsmTextureVariables(FsmVariables variables)
+        {
+            if (variables == null)
+                return 0;
+
+            return ApplyTextureList(variables.TextureVariables) + ApplyTextureList(variables.ObjectVariables);
+        }
+
+        private int ApplyLoadedActionTextureReferences(FsmStateAction action)
+        {
+            if (action == null)
+                return 0;
+
+            Type actionType = action.GetType();
+            if (!textureActionFields.TryGetValue(actionType, out FieldInfo[] fields))
+            {
+                fields = FsmUtils.GetFields(actionType).Where(field => !field.IsInitOnly && IsTextureParameterType(
+                    field.FieldType.IsArray ? field.FieldType.GetElementType() : field.FieldType)).ToArray();
+                textureActionFields.Add(actionType, fields);
+            }
+
+            int applied = 0;
+            foreach (FieldInfo field in fields)
+            {
+                object value = field.GetValue(action);
+                if (value is IList list)
+                    applied += ApplyTextureList(list);
+                else if (value is Texture texture)
+                    applied += ApplyTextureReference(texture, () => field.GetValue(action), replacement => field.SetValue(action, replacement));
+                else
+                    applied += ApplyTextureParameter(value);
+            }
+            return applied;
+        }
+
+        private static bool IsTextureParameterType(Type type)
+        {
+            return typeof(Texture).IsAssignableFrom(type)
+                || typeof(FsmObject).IsAssignableFrom(type)
+                || type == typeof(FsmVar)
+                || type == typeof(FsmProperty);
+        }
+
+        private bool ContainsTextureTarget(IList list)
+        {
+            if (list == null)
+                return false;
+
+            foreach (object parameter in list)
+            {
+                Texture texture = parameter as Texture;
+                if (parameter is FsmObject fsmObject)
+                    texture = fsmObject.Value as Texture;
+                else if (parameter is FsmVar variable)
+                    texture = variable.objectReference as Texture;
+                else if (parameter is FsmProperty property)
+                {
+                    if (HasTextureTarget(property.TextureParameter?.Value))
+                        return true;
+                    texture = property.ObjectParameter?.Value as Texture;
+                }
+
+                if (HasTextureTarget(texture))
+                    return true;
+            }
+            return false;
+        }
+
+        private bool HasTextureTarget(Texture texture)
+        {
+            return texture != null && TryGetReplacementTexture(texture, null, out Texture2D replacement, out _)
+                && replacement != null && !ReferenceEquals(texture, replacement);
+        }
+
+        private int ApplyTextureList(IList list)
+        {
+            if (list == null || list.IsReadOnly || !visitedTextureParameters.Add(list))
+                return 0;
+
+            int applied = 0;
+            for (int i = 0; i < list.Count; i++)
+            {
+                object value = list[i];
+                if (value is Texture texture)
+                {
+                    int index = i;
+                    applied += ApplyTextureReference(texture, () => index < list.Count ? list[index] : null,
+                        replacement => list[index] = replacement);
+                }
+                else
+                    applied += ApplyTextureParameter(value);
+            }
+            return applied;
+        }
+
+        private int ApplyTextureParameter(object parameter)
+        {
+            if (parameter is FsmProperty property)
+                return ApplyTextureParameter(property.TextureParameter) + ApplyTextureParameter(property.ObjectParameter);
+
+            if (parameter is FsmObject fsmObject && fsmObject.Value is Texture texture
+                && visitedTextureParameters.Add(fsmObject))
+            {
+                return ApplyTextureReference(texture, () => fsmObject.Value, replacement => fsmObject.Value = replacement);
+            }
+
+            if (parameter is FsmVar variable && variable.objectReference is Texture objectTexture
+                && visitedTextureParameters.Add(variable))
+            {
+                return ApplyTextureReference(objectTexture, () => variable.objectReference,
+                    replacement => variable.objectReference = replacement);
+            }
+
+            return 0;
+        }
+
+        private int ApplyTextureReference(Texture original, Func<object> getCurrent, Action<Texture> setTexture)
+        {
+            if (original == null || !TryGetReplacementTexture(original, null, out Texture2D replacement, out string key)
+                || replacement == null || ReferenceEquals(original, replacement))
+                return 0;
+
+            CopyTextureSettings(original, replacement);
+            setTexture(replacement);
+            restoreTextureReferences.Add(() =>
+            {
+                // Leave a reference alone if the game changed it since the initial pass.
+                if (ReferenceEquals(getCurrent(), replacement))
+                    setTexture(original);
+            });
+            matchedTextureNames.Add(key);
+            return 1;
+        }
+
+        private void RestorePlayMakerTextureReferences()
+        {
+            for (int i = restoreTextureReferences.Count - 1; i >= 0; i--)
+                restoreTextureReferences[i]();
+
+            restoreTextureReferences.Clear();
+            visitedTextureParameters.Clear();
+        }
+
+        private int InstallPokerTextureHooks()
+        {
+            GameObject machine = LocalizationUtils.FindGameObjectIncludingInactive(PokerMachinePath);
+            if (machine == null || machine == hookedPokerMachine)
+                return 0;
+
+            int installed = 0;
+            foreach (PlayMakerFSM fsm in machine.GetComponentsInChildren<PlayMakerFSM>(true))
+            {
+                if (fsm.gameObject != machine && fsm.name != "Pokeri-Game" && fsm.name != "Pokeri-MainMenu")
+                    continue;
+                if (fsm.Fsm == null || fsm.FsmStates == null)
+                    continue;
+                if (!fsm.Fsm.Initialized)
+                    fsm.Fsm.Init(fsm);
+
+                foreach (FsmState state in fsm.FsmStates)
+                {
+                    FsmStateAction[] actions = state.Actions;
+                    // Insert after each screen change, working backwards to keep the original indices.
+                    for (int i = actions.Length - 1; i >= 0; i--)
+                    {
+                        SetMaterialTexture change = actions[i] as SetMaterialTexture;
+                        Texture screen = change?.texture?.Value;
+                        Material material = change?.material?.Value;
+                        if (material == null || screen == null || !screen.name.StartsWith("Pokeri-", StringComparison.OrdinalIgnoreCase))
+                            continue;
+
+                        int after = i + 1 == actions.Length ? -1 : i + 1;
+                        if (MSCLoader.PlayMakerExtensions.FsmInject(fsm, state.Name,
+                            (Action)delegate { ApplyMaterialProperty(material, "_MainTex", null); }, false, after, false))
+                            installed++;
+                    }
+                }
+            }
+            hookedPokerMachine = machine;
+            return installed;
+        }
+
         private int ApplyCameraOverlays()
         {
             if (replacementTextures.Count == 0 || sceneTextureKeys.Count == 0)
                 return 0;
 
-            ScreenOverlay[] overlays = Resources.FindObjectsOfTypeAll<ScreenOverlay>();
+            ScreenOverlay[] overlays = GetOverlayTargets();
             if (overlays == null || overlays.Length == 0)
                 return 0;
 
@@ -344,7 +754,7 @@ namespace MWC_Localization_Core
 
                 Texture2D replacement;
                 string matchedName;
-                if (!TryGetReplacementTexture(overlay.texture.name, out replacement, out matchedName) || IsUnityObjectNull(replacement))
+                if (!TryGetReplacementTexture(overlay.texture, null, out replacement, out matchedName) || IsUnityObjectNull(replacement))
                     continue;
 
                 if (ReferenceEquals(overlay.texture, replacement))
@@ -357,12 +767,60 @@ namespace MWC_Localization_Core
                     originalOverlayTextures.Add(overlay, overlay.texture);
 
                 CopyTextureSettings(overlay.texture, replacement);
-                string oldName = overlay.texture.name;
                 overlay.texture = replacement;
                 matchedTextureNames.Add(matchedName);
                 applied++;
+            }
 
-                CoreConsole.Print($"[{Name}] Replaced ScreenOverlay '{oldName}'");
+            return applied;
+        }
+
+        private int ApplyImageSprites()
+        {
+            if (replacementTextures.Count == 0 || sceneTextureKeys.Count == 0)
+                return 0;
+
+            Image[] images = GetImageTargets();
+            if (images == null || images.Length == 0)
+                return 0;
+
+            int applied = 0;
+            for (int i = 0; i < images.Length; i++)
+            {
+                Image image = images[i];
+                if (IsUnityObjectNull(image))
+                    continue;
+
+                try
+                {
+                    Sprite currentSprite = image.sprite;
+                    if (IsUnityObjectNull(currentSprite) || IsReplacementSprite(currentSprite))
+                        continue;
+
+                    Texture2D replacementTexture;
+                    string matchedName;
+                    if (!TryGetReplacementTextureForSprite(currentSprite, out replacementTexture, out matchedName)
+                        || IsUnityObjectNull(replacementTexture))
+                    {
+                        continue;
+                    }
+
+                    if (!originalImageSprites.ContainsKey(image))
+                        originalImageSprites.Add(image, currentSprite);
+
+                    CopyTextureSettings(currentSprite.texture, replacementTexture);
+                    Sprite replacementSprite = GetReplacementSprite(currentSprite, replacementTexture);
+                    if (IsUnityObjectNull(replacementSprite))
+                        continue;
+
+                    image.sprite = replacementSprite;
+                    matchedTextureNames.Add(matchedName);
+                    applied++;
+                }
+                catch (Exception ex)
+                {
+                    CoreConsole.Warning($"[{Name}] Skipped a UI Image during texture replacement: {ex.Message}");
+                }
             }
 
             return applied;
@@ -381,8 +839,6 @@ namespace MWC_Localization_Core
             if (IsUnityObjectNull(fsm))
                 return 0;
 
-            // Already hooked (F8 reload): the live hook reads replacementTextures at fire
-            // time, so just re-apply against the freshly loaded textures.
             if (ReferenceEquals(fsm, rallyHookedFsm))
                 return ApplyTexturesOnObject(go, RallyCardTextureSuffix);
 
@@ -406,7 +862,7 @@ namespace MWC_Localization_Core
 
             rallyHookedFsm = fsm;
             ApplyTexturesOnObject(go, RallyCardTextureSuffix);
-            CoreConsole.Print($"[{Name}] Installed rally texture refresh hook");
+            CoreConsole.Print($"[{Name}] Installed the rally texture refresh hook");
             return 1;
         }
 
@@ -457,6 +913,33 @@ namespace MWC_Localization_Core
             return TryGetReplacementTexture(sourceTextureName, null, out replacement, out matchedName);
         }
 
+        private bool TryGetReplacementTexture(Texture source, string suffix, out Texture2D replacement, out string matchedName)
+        {
+            replacement = null;
+            matchedName = null;
+            if (source == null)
+                return false;
+
+            // Two game textures are named "title". The export suffix distinguishes
+            // the Wild Vest title in the PNG pack, while Unity exposes only "title".
+            if (string.IsNullOrEmpty(suffix) && TryGetWildVestTitle(source, out replacement))
+            {
+                matchedName = WildVestTitleReplacementName;
+                return true;
+            }
+
+            return TryGetReplacementTexture(source.name, suffix, out replacement, out matchedName);
+        }
+
+        private bool TryGetWildVestTitle(Texture source, out Texture2D replacement)
+        {
+            replacement = null;
+            return source != null && source.width == 320 && source.height == 240
+                && string.Equals(NormalizeTextureName(source.name), "title", StringComparison.OrdinalIgnoreCase)
+                && replacementTextures.TryGetValue(WildVestTitleReplacementName, out replacement)
+                && replacement != null;
+        }
+
         private bool TryGetReplacementTexture(
             string sourceTextureName,
             string textureKeySuffix,
@@ -480,6 +963,64 @@ namespace MWC_Localization_Core
             }
 
             return false;
+        }
+
+        private bool TryGetReplacementTextureForSprite(Sprite sprite, out Texture2D replacement, out string matchedName)
+        {
+            replacement = null;
+            matchedName = null;
+
+            if (IsUnityObjectNull(sprite))
+                return false;
+
+            Texture2D sourceTexture = sprite.texture;
+            if (TryGetWildVestTitle(sourceTexture, out replacement))
+            {
+                matchedName = WildVestTitleReplacementName;
+                return true;
+            }
+
+            if (TryGetReplacementTexture(sprite.name, out replacement, out matchedName))
+                return true;
+
+            return TryGetReplacementTexture(sourceTexture, null, out replacement, out matchedName);
+        }
+
+        private Sprite GetReplacementSprite(Sprite sourceSprite, Texture2D replacementTexture)
+        {
+            Sprite replacementSprite;
+            if (replacementSprites.TryGetValue(sourceSprite, out replacementSprite) && !IsUnityObjectNull(replacementSprite))
+                return replacementSprite;
+
+            Rect sourceRect = sourceSprite.rect;
+            Vector2 pivot = new Vector2(0.5f, 0.5f);
+            if (sourceRect.width > 0f && sourceRect.height > 0f)
+                pivot = new Vector2(sourceSprite.pivot.x / sourceRect.width, sourceSprite.pivot.y / sourceRect.height);
+
+            Rect replacementRect = new Rect(0f, 0f, replacementTexture.width, replacementTexture.height);
+            Texture2D sourceTexture = sourceSprite.texture;
+            if (!IsUnityObjectNull(sourceTexture)
+                && sourceTexture.width == replacementTexture.width
+                && sourceTexture.height == replacementTexture.height)
+            {
+                replacementRect = sourceRect;
+            }
+
+            replacementSprite = Sprite.Create(
+                replacementTexture,
+                replacementRect,
+                pivot,
+                sourceSprite.pixelsPerUnit,
+                0,
+                SpriteMeshType.FullRect,
+                sourceSprite.border);
+            if (IsUnityObjectNull(replacementSprite))
+                return null;
+
+            replacementSprite.name = sourceSprite.name;
+            replacementSprites[sourceSprite] = replacementSprite;
+            replacementSpriteSet.Add(replacementSprite);
+            return replacementSprite;
         }
 
         private bool TryGetRallyCoverReplacement(
@@ -542,7 +1083,7 @@ namespace MWC_Localization_Core
                     }
                     catch (Exception ex)
                     {
-                        CoreConsole.Warning($"[{Name}] Skipped restoring texture on '{material.name}': {ex.Message}");
+                        CoreConsole.Warning($"[{Name}] Failed to restore a texture on material '{material.name}': {ex.Message}");
                     }
                 }
             }
@@ -561,7 +1102,6 @@ namespace MWC_Localization_Core
             originalOverlayTextures.Clear();
         }
 
-        // Scene change: drop backups whose material/overlay was unloaded with the old scene.
         private void PruneDestroyedBackups()
         {
             List<Material> deadMaterials = new List<Material>();
@@ -581,6 +1121,47 @@ namespace MWC_Localization_Core
             }
             for (int i = 0; i < deadOverlays.Count; i++)
                 originalOverlayTextures.Remove(deadOverlays[i]);
+        }
+
+        private void RestoreOriginalImageSprites()
+        {
+            foreach (KeyValuePair<Image, Sprite> pair in originalImageSprites)
+            {
+                Image image = pair.Key;
+                if (IsUnityObjectNull(image))
+                    continue;
+
+                try
+                {
+                    image.sprite = pair.Value;
+                }
+                catch (Exception ex)
+                {
+                    CoreConsole.Warning($"[{Name}] Failed to restore a UI Image sprite: {ex.Message}");
+                }
+            }
+
+            originalImageSprites.Clear();
+        }
+
+        private void DestroyReplacementSprites()
+        {
+            foreach (KeyValuePair<Sprite, Sprite> pair in replacementSprites)
+            {
+                if (IsUnityObjectNull(pair.Value))
+                    continue;
+
+                try
+                {
+                    UnityEngine.Object.Destroy(pair.Value);
+                }
+                catch
+                {
+                }
+            }
+
+            replacementSprites.Clear();
+            replacementSpriteSet.Clear();
         }
 
         private void DestroyReplacementTextures()
@@ -613,13 +1194,26 @@ namespace MWC_Localization_Core
 
         private void LogUnmatchedTextures()
         {
+            List<string> unmatched = new List<string>();
             foreach (string textureName in sceneTextureKeys)
             {
                 if (matchedTextureNames.Contains(textureName))
                     continue;
 
-                CoreConsole.Print($"[{Name}] PNG did not match any loaded texture in {loadedSceneName}: {textureName}.png");
+                unmatched.Add(textureName + ".png");
             }
+
+            if (unmatched.Count == 0)
+                return;
+
+            const int sampleLimit = 5;
+            int sampleCount = Math.Min(unmatched.Count, sampleLimit);
+            string[] sample = new string[sampleCount];
+            for (int i = 0; i < sampleCount; i++)
+                sample[i] = unmatched[i];
+
+            string suffix = unmatched.Count > sampleCount ? ", ..." : string.Empty;
+            CoreConsole.Print($"[{Name}] {unmatched.Count} PNG entries had no matching texture target in {loadedSceneName}: {string.Join(", ", sample)}{suffix}");
         }
 
         private static bool IsPngPath(string path)
@@ -744,6 +1338,16 @@ namespace MWC_Localization_Core
         private static bool IsUnityObjectNull(UnityEngine.Object obj)
         {
             return ReferenceEquals(obj, null) || obj == null;
+        }
+
+        private bool IsReplacementSprite(Sprite sprite)
+        {
+            return !IsUnityObjectNull(sprite) && replacementSpriteSet.Contains(sprite);
+        }
+
+        private static int Count(Array values)
+        {
+            return values != null ? values.Length : 0;
         }
     }
 }

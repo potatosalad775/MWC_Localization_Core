@@ -44,6 +44,7 @@ namespace MWC_Localization_Core
         // Leaving a scene clears its translated flag so we re-translate on return.
         private string currentScene = string.Empty;
         private readonly HashSet<string> translatedScenes = new HashSet<string>();
+        private bool gamePostLoadReached;
 
         // LateUpdate driver
         private GameObject lateUpdateHandlerObject;
@@ -58,11 +59,14 @@ namespace MWC_Localization_Core
         private SettingsCheckBox showDebugLogs;
         private SettingsCheckBox showWarningLogs;
         private SettingsCheckBox enableTextureReplacement;
+        private SettingsCheckBox loadTextureMods;
+        private TextureReplacementSurface textureReplacementSurface;
 
         public override void ModSetup()
         {
             SetupFunction(Setup.ModSettings, Mod_Settings);
             SetupFunction(Setup.OnMenuLoad, Mod_OnMenuLoad);
+            SetupFunction(Setup.PreLoad, Mod_PreLoad, "Capturing original texture targets...");
             SetupFunction(Setup.PostLoad, Mod_PostLoad);
             SetupFunction(Setup.Update, Mod_Update);
         }
@@ -74,6 +78,7 @@ namespace MWC_Localization_Core
 
             Settings.AddHeader("Features");
             enableTextureReplacement = Settings.AddCheckBox("enableTextureReplacement", "Enable texture replacement (applies on reload / next scene)", true);
+            loadTextureMods = Settings.AddCheckBox("loadTextureMods", "Replace textures used by other mods (applies on reload / next scene)", false);
 
             Settings.AddHeader("Miscellaneous Options");
             showDebugLogs = Settings.AddCheckBox("showDebugLogs", "Show debug messages in console", false);
@@ -94,6 +99,7 @@ namespace MWC_Localization_Core
 
             translatedScenes.Clear();
             currentScene = string.Empty;
+            gamePostLoadReached = false;
 
             LoadCustomFonts();
 
@@ -109,6 +115,10 @@ namespace MWC_Localization_Core
                 translator,
                 ModLoader.GetModAssetsFolder(this));
 
+            textureReplacementSurface = new TextureReplacementSurface(
+                () => loadTextureMods?.GetValue() ?? false,
+                () => enableTextureReplacement?.GetValue() ?? true);
+
             surfaces = new List<ITranslationSurface>
             {
                 new FsmGuiTranslator(),
@@ -116,7 +126,7 @@ namespace MWC_Localization_Core
                 new ArrayListProxyHandler(),
                 new HashTableProxyHandler(),
                 new FsmTextHook(),
-                new TextureReplacementSurface(() => enableTextureReplacement?.GetValue() ?? true),
+                textureReplacementSurface,
             };
 
             for (int i = 0; i < surfaces.Count; i++)
@@ -129,8 +139,14 @@ namespace MWC_Localization_Core
             config.ApplyGameObjectAdjustments();
         }
 
+        private void Mod_PreLoad()
+        {
+            textureReplacementSurface?.CaptureTextureTargetsBeforeMods();
+        }
+
         private void Mod_PostLoad()
         {
+            gamePostLoadReached = true;
             ModConsole.Print($"[{Name}] Game fully loaded - translating...");
             TranslateScene();
             MarkSceneTranslated("GAME");
@@ -197,7 +213,9 @@ namespace MWC_Localization_Core
                 CoreConsole.Print($"[{Name}] Translating Game scene...");
                 TranslateScene();
                 MarkSceneTranslated("GAME");
-                RunSurfaceInitialPasses("Initial ");
+                // Texture references may still be populated during loading. Defer their
+                // initial pass until PostLoad so it sees the final game targets.
+                RunSurfaceInitialPasses("Initial ", skipTextures: !gamePostLoadReached);
                 config.ApplyGameObjectAdjustments();
             }
             else if (sceneName == "Intro" && ShouldTranslateScene("Intro"))
@@ -229,11 +247,14 @@ namespace MWC_Localization_Core
         private bool HasSceneBeenTranslated(string scene) { return translatedScenes.Contains(scene); }
         private void MarkSceneTranslated(string scene) { translatedScenes.Add(scene); }
 
-        private void RunSurfaceInitialPasses(string logPrefix)
+        private void RunSurfaceInitialPasses(string logPrefix, bool skipTextures = false)
         {
             if (surfaces == null) return;
             for (int i = 0; i < surfaces.Count; i++)
             {
+                if (skipTextures && surfaces[i] == textureReplacementSurface)
+                    continue;
+
                 int count = surfaces[i].InitialPass();
                 if (count > 0)
                     CoreConsole.Print($"[{Name}] {logPrefix ?? string.Empty}{surfaces[i].Name}: translated {count}");
@@ -392,7 +413,7 @@ namespace MWC_Localization_Core
             {
                 currentScene = sceneName;
                 MarkSceneTranslated(sceneName);
-                RunSurfaceInitialPasses("Reload ");
+                RunSurfaceInitialPasses("Reload ", skipTextures: sceneName == "GAME" && !gamePostLoadReached);
                 config.ApplyGameObjectAdjustments();
             }
 
