@@ -59,11 +59,13 @@ namespace MWC_Localization_Core
         private SettingsCheckBox showDebugLogs;
         private SettingsCheckBox showWarningLogs;
         private SettingsCheckBox enableTextureReplacement;
+        private TextureReplacementSurface textureReplacementSurface;
 
         public override void ModSetup()
         {
             SetupFunction(Setup.ModSettings, Mod_Settings);
             SetupFunction(Setup.OnMenuLoad, Mod_OnMenuLoad);
+            SetupFunction(Setup.PreLoad, Mod_PreLoad, "Capturing original game textures...");
             SetupFunction(Setup.PostLoad, Mod_PostLoad);
             SetupFunction(Setup.Update, Mod_Update);
         }
@@ -111,6 +113,7 @@ namespace MWC_Localization_Core
                 translator,
                 ModLoader.GetModAssetsFolder(this));
 
+            textureReplacementSurface = new TextureReplacementSurface(() => enableTextureReplacement?.GetValue() ?? true);
             surfaces = new List<ITranslationSurface>
             {
                 new FsmGuiTranslator(),
@@ -118,7 +121,7 @@ namespace MWC_Localization_Core
                 new ArrayListProxyHandler(),
                 new HashTableProxyHandler(),
                 new FsmTextHook(),
-                new TextureReplacementSurface(() => enableTextureReplacement?.GetValue() ?? true),
+                textureReplacementSurface,
             };
 
             for (int i = 0; i < surfaces.Count; i++)
@@ -131,6 +134,11 @@ namespace MWC_Localization_Core
             config.ApplyGameObjectAdjustments();
         }
 
+        private void Mod_PreLoad()
+        {
+            textureReplacementSurface?.CaptureTextureTargets();
+        }
+
         private void Mod_PostLoad()
         {
             ModConsole.Print($"[{Name}] Game fully loaded - translating...");
@@ -139,6 +147,7 @@ namespace MWC_Localization_Core
             lastLevel = Application.loadedLevel;
             MarkSceneTranslated("GAME");
             RunSurfaceInitialPasses(null);
+            textureReplacementSurface?.ApplyDynamicTextures();
             config.ApplyGameObjectAdjustments();
 
             // ALL continuous monitoring runs in LateUpdate to get correct timing relative to game updates.
@@ -407,6 +416,7 @@ namespace MWC_Localization_Core
                 currentScene = sceneName;
                 MarkSceneTranslated(sceneName);
                 RunSurfaceInitialPasses("Reload ");
+                textureReplacementSurface?.ApplyDynamicTextures();
                 config.ApplyGameObjectAdjustments();
             }
 
